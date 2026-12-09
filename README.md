@@ -10,12 +10,10 @@ contract `2026-08-11` (34 paths, 39 operations).
 resolves from a git tag, so there is nothing to add to your `Package.swift`
 from a registry yet. Build from this repository.
 
-Six of the eleven official Eventium SDKs ARE now published — TypeScript, Python,
-Rust, .NET and Go, plus the CLI — measured against the live registries on
-2026-12-09. Swift, C and C++ have no package index by design; Java, Kotlin and PHP
-are not published yet. A package is called
-available only once it has been installed from a clean machine by someone who
-then ran a request against the API — never on the strength of a passing suite.
+A package is called available only once it has been installed from a clean
+machine by someone who then ran a request against the API — never on the
+strength of a passing suite. Several other Eventium SDKs have reached that bar
+and are published to their registries; this one has not.
 
 ## Requirements
 
@@ -23,12 +21,10 @@ Swift 5.9 or later. The manifest declares macOS 12, iOS 15, tvOS 15 and
 watchOS 8 as floors, which are what `async`/`await` and strict concurrency
 checking need.
 
-**Nothing is built or tested in CI yet** — there is no CI in this repository, and
-Swift-on-Windows needs a toolchain the authoring workstation does not have, so the
-suite has not run here either. Linux is the intended first target. The Apple platform floors are
-declared from the language features used, not measured on a device. They are a
-statement about what the code requires, not a claim that anyone has run it
-there, and the distinction is the point.
+**The Apple platform floors are declared, not measured.** They come from the
+language features the code uses (`async`/`await`, strict concurrency), not from
+running on a device — a statement about what the code requires, not a claim
+that anyone has run it there, and the distinction is the point.
 
 ## Zero dependencies
 

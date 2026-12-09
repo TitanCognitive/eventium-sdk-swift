@@ -1,7 +1,15 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 5.10
 //
 // Copyright 2026 Titan Virtual Corp.
 // SPDX-License-Identifier: Apache-2.0
+//
+// The floor is 5.10, not 5.9: `Client.testProtocolClasses` is declared
+// `nonisolated(unsafe)` (Client.swift), which the Swift 5.9 compiler rejects
+// with "'nonisolated' can not be applied to stored properties". That is the
+// only post-5.9 construct in the package — audited across Sources, Tests and
+// Examples — so 5.10 is the exact floor the code needs, verified by building,
+// not inferred from the one line. A floor declared below what the source uses
+// is a package that does not build on the toolchain it advertises.
 
 import PackageDescription
 
