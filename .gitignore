@@ -1,0 +1,5 @@
+# SwiftPM build products and local IDE state. Never committed:
+# .build alone is hundreds of megabytes of object files.
+.build/
+.swiftpm/
+*.xcodeproj
