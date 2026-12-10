@@ -17,7 +17,7 @@ public enum Contract {
     /// The parsed document.
     public static var document: [String: Any] { loaded.parsed }
 
-    /// The contract's `info.version`, e.g. `"2026-08-11"`.
+    /// The contract's `info.version`, e.g. `"2026-12-09.3"`.
     public static var version: String {
         (document["info"] as? [String: Any])?["version"] as? String ?? ""
     }

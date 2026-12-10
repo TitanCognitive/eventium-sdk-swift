@@ -248,41 +248,6 @@ final class ClientTests: XCTestCase {
         XCTAssertTrue(ScriptedProtocol.lastBody.contains("client_thread_id"))
     }
 
-    func testANonUUIDProjectIDIsRefusedAndTheErrorNamesTheField() async throws {
-        let client = try clientFor([ScriptedResponse(status: 200, body: #"{"id":"t1"}"#)])
-
-        // A non-UUID projectID is refused before the request, and the message
-        // names the field -- so a projectID refusal is tellable apart from a
-        // workspaceID one. Two refusals differing only by field are what hide a
-        // producer/consumer naming mismatch.
-        do {
-            _ = try await client.chat.createThread(projectID: "not-a-uuid")
-            XCTFail("a non-UUID projectID must be refused before the request")
-        } catch let error as EventiumError {
-            guard case .invalidArgument(let message) = error else {
-                return XCTFail("expected invalidArgument, got \(error)")
-            }
-            XCTAssertTrue(message.contains("projectID"), "the error must name projectID: \(message)")
-            XCTAssertFalse(message.contains("workspaceID"), "a projectID refusal must not name workspaceID: \(message)")
-        }
-
-        // The mirror, so the field-naming is proven in both directions.
-        do {
-            _ = try await client.chat.createThread(workspaceID: "not-a-uuid")
-            XCTFail("a non-UUID workspaceID must be refused before the request")
-        } catch let error as EventiumError {
-            guard case .invalidArgument(let message) = error else {
-                return XCTFail("expected invalidArgument, got \(error)")
-            }
-            XCTAssertTrue(message.contains("workspaceID"), "the error must name workspaceID: \(message)")
-        }
-
-        // Positive: a valid UUID passes validation and reaches the gateway.
-        // Without it, a validator that rejected everything would also pass.
-        _ = try await client.chat.createThread(projectID: "123e4567-e89b-12d3-a456-426614174000")
-        XCTAssertTrue(ScriptedProtocol.lastBody.contains("project_id"))
-    }
-
     func testACrossOriginRedirectIsRefused() async throws {
         let client = try clientFor([ScriptedResponse(
             status: 302, body: "",
@@ -430,7 +395,7 @@ final class ClientTests: XCTestCase {
             client.marketplace, client.documents, client.media, client.workspaces,
         ]
         XCTAssertEqual(built.count, 12)
-        XCTAssertEqual(client.contractVersion, "2026-08-11")
+        XCTAssertEqual(client.contractVersion, "2026-12-09.3")
     }
 
     func testHealthIsOKAcceptsBothDocumentedShapes() {

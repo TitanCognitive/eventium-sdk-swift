@@ -2,7 +2,7 @@
 
 The official Swift client for the Eventium API — governed Atlas memory, chat,
 documents, media, skills and the marketplace — built against the pinned
-contract `2026-08-11` (34 paths, 39 operations).
+contract `2026-12-09.3` (37 paths, 42 operations).
 
 ## Status: not published
 
