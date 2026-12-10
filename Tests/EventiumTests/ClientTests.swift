@@ -395,7 +395,7 @@ final class ClientTests: XCTestCase {
             client.marketplace, client.documents, client.media, client.workspaces,
         ]
         XCTAssertEqual(built.count, 12)
-        XCTAssertEqual(client.contractVersion, "2026-12-09.3")
+        XCTAssertEqual(client.contractVersion, "2026-12-10.1")
     }
 
     func testHealthIsOKAcceptsBothDocumentedShapes() {

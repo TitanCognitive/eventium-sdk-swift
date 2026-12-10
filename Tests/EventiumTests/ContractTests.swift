@@ -140,7 +140,7 @@ final class ContractTests: XCTestCase {
     func testTheContractPublishesThirtyFourPaths() {
         // 37 since 2026-12-02: the contract grew to 37 paths / 42 operations on 2026-12-02 (Developer Agent Gateway)
         XCTAssertEqual(Contract.paths.count, 37)
-        XCTAssertEqual(Contract.version, "2026-12-09.3")
+        XCTAssertEqual(Contract.version, "2026-12-10.1")
     }
 
     func testNoProjectsOperationIsClaimed() {
