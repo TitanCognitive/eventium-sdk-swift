@@ -94,7 +94,7 @@ extension Request: @unchecked Sendable {}
 
 /// An Eventium API client.
 public final class Client: @unchecked Sendable {
-    public static let version = "0.1.5"
+    public static let version = "0.1.6"
 
     /// Methods that cannot create an effect, so they need no idempotency key.
     ///

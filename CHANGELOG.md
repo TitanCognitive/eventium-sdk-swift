@@ -9,6 +9,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.6] - 2026-12-11
+
+Three operations the contract publishes had no named path in this SDK.
+
+### Added - `dev_agent_models`, `dev_agent_turn`, `developer_mcp_test_catalog`
+
+The path table carried 27 of the 30 entries the other SDKs name. All three absent
+keys are published by the pinned contract (`2026-12-10.1`, 37 paths) and were already
+embedded in this package:
+
+```
+dev_agent_models            GET   /api/dev/agent/models
+dev_agent_turn              POST  /api/dev/agent/turn
+developer_mcp_test_catalog  GET   /api/developer/mcp-test/catalog
+```
+
+Nothing became unreachable while they were missing — a caller could pass the path
+string directly — so this is completeness rather than a defect repair. Found by
+independent certification reading the DISTRIBUTED tag tarball, not the repository.
+
+**`ContractTests.testPathTableMatchesPythonSDK` detects exactly this, and it had been
+reporting the divergence correctly to nobody.** It resolves the Python SDK by a
+monorepo-relative path that is never present in a published tag, so it skipped. The
+skip is deliberately honest — this file already explains why it throws `XCTSkip`
+rather than returning, *because a bare return reports the test as PASSED* — and
+`EVENTIUM_SDK_PARITY_REQUIRED=1` turns absence into a failure. But **the default path
+is the one that runs, and the default was the skip.** An override CI sets and a
+release does not is a guard for CI, not for the artifact.
+
+Verified with both arms against the **published PyPI `eventium` 0.1.5 wheel** rather
+than a monorepo sibling, so this is parity between two distributed artifacts:
+
+```
+parity REQUIRED, Python source hidden    exit 1, 2 failures
+parity REQUIRED, published Python given  exit 0, 11 tests, 0 failures, 0 skipped
+```
+
+The control arm is the point: without it, a pass shows only that the test ran, not
+that it could have failed. Full suite on `swift:6.0`: build clean, 71 tests, 0
+failures.
+
 ## [0.1.5] - 2026-12-11
 
 ### Fixed
