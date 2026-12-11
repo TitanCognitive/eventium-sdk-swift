@@ -51,11 +51,28 @@ func keys(_ client: Client) async throws {
 }
 
 func chat(_ client: Client, _ message: String) async throws {
+    // A turn belongs to a thread, so the thread comes first. There is no
+    // documented operation that streams without one.
     let thread = try await client.chat.createThread(mode: "single")
-    let threadID = Page.field(thread, "id")
+    // Chat.threadIDFrom, NOT Page.field(thread, "id"). The 201 answers
+    // {"schema_version":"1.0","thread":{...,"id":"<uuid>"}}, so reading the
+    // top level returns "" from a successful create -- the java and kotlin
+    // SDKs shipped exactly that, handing back a null id on every success.
+    let threadID = Chat.threadIDFrom(thread)
     print("thread:", threadID)
 
-    let stream = try await client.chat.stream(message, threadID: threadID)
+    // Minted HERE rather than inside the SDK, because RESUMING needs the SAME
+    // value: an unknown client_request_id on reconnect makes the server
+    // dispatch a SECOND execution instead of re-attaching to the first, which
+    // is a silent duplicate run rather than a visible error. A value you never
+    // saw cannot be deliberately re-sent, so a resumable caller keeps its own.
+    let clientRequestID = Namespace.newClientRequestID()
+
+    // mode is auto, write or rule -- a DIFFERENT enum from createThread's
+    // single/multi. Pass the same clientRequestID with a lastEventID to
+    // resume rather than re-run.
+    let stream = try await client.chat.stream(
+        message, threadID: threadID, mode: "auto", clientRequestID: clientRequestID)
     for try await event in stream {
         print(event.text, terminator: "")
     }
@@ -64,6 +81,11 @@ func chat(_ client: Client, _ message: String) async throws {
     // Reached only when a terminal event arrived: iteration throws otherwise,
     // rather than letting a truncated answer look like a finished one.
     print("completed:", stream.completed, "last event:", stream.lastEventID)
+    if !stream.completed {
+        print("resume from last event:", stream.lastEventID,
+              "re-sending client_request_id:", clientRequestID,
+              "-- a NEW one would start a second execution rather than re-attach")
+    }
 }
 
 @main

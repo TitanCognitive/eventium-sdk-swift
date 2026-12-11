@@ -36,7 +36,28 @@ public class Namespace {
     }
 
     /// A client-side thread id, used as the gateway's `source_id`.
-    static func newClientThreadID() -> String { UUID().uuidString.lowercased() }
+    static func newClientThreadID() -> String { newUUID() }
+
+    /// A UUIDv4, lowercased, which is the form the gateway returns.
+    public static func newUUID() -> String { UUID().uuidString.lowercased() }
+
+    /// Mints a `client_request_id` for one streamed turn.
+    ///
+    /// This is the turn's DURABLE EXECUTION IDENTITY, not a trace id. The
+    /// gateway uses it to decide whether an arriving request is a new turn or
+    /// a reconnect to one already running, so a reconnect carrying an unknown
+    /// value makes the server dispatch a SECOND execution rather than
+    /// re-attaching to the first -- a silent duplicate run rather than a
+    /// visible error. Mint it once per logical turn and re-send the same
+    /// value when resuming.
+    public static func newClientRequestID() -> String { newUUID() }
+
+    /// The `mode` enum of `POST /api/chat/stream`.
+    ///
+    /// A DIFFERENT closed set from thread creation's `single`/`multi`.
+    /// Conflating the two sends "single" to an operation that accepts none
+    /// of it.
+    public static let streamModes = ["auto", "write", "rule"]
 }
 
 public final class Health: Namespace {
@@ -198,6 +219,42 @@ public final class Webhooks: Namespace {
 }
 
 public final class Chat: Namespace {
+    /// The server's bound on `message.content`, measured from the handler.
+    ///
+    /// Content is TRIMMED and then length-checked, and empty is rejected.
+    public static let messageContentMax = 10000
+
+    /// The thread object from a `createThread` response, either shape.
+    ///
+    /// UNWRAP THE ENVELOPE. `POST /api/chat/threads` answers
+    /// `{"schema_version": "1.0", "thread": {...}}`, measured on the live
+    /// gateway, while `GET /api/chat/threads` yields bare thread objects
+    /// inside `items`. Reading `id` off the top level of the 201 returns nil
+    /// from a perfectly successful create -- which is exactly what the java
+    /// and kotlin SDKs did, handing back a null id on every success while
+    /// nothing failed and so nothing reported it.
+    ///
+    /// This defect was MASKED by the other one: the same call omitted the
+    /// contract-required Idempotency-Key and 422'd, so the response path was
+    /// never reached. You cannot find a parsing bug on a request that never
+    /// succeeds, which is why fixing the header revealed this.
+    ///
+    /// BOTH shapes are accepted rather than the enveloped one alone: the
+    /// contract declares NO schema for that 201, so it cannot adjudicate
+    /// which is canonical, and a client that understood only the envelope
+    /// would break on the flat form several fixtures already return.
+    public static func threadFrom(_ response: Any?) -> [String: Any] {
+        guard let object = response as? [String: Any] else { return [:] }
+        if let inner = object["thread"] as? [String: Any] { return inner }
+        return object
+    }
+
+    /// The created thread's id, from either response shape, or "".
+    public static func threadIDFrom(_ response: Any?) -> String {
+        let thread = threadFrom(response)
+        return (thread["id"] as? String) ?? (thread["thread_id"] as? String) ?? ""
+    }
+
     public func listThreads() async throws -> [Any] {
         Page.items(try await client.send(Request("GET", APIPaths.of("chat_threads"))))
     }
@@ -206,16 +263,41 @@ public final class Chat: Namespace {
     /// `source_id`, so re-sending the same value returns the existing
     /// thread rather than creating a second one. One is minted when nil.
     ///
-    /// No `Idempotency-Key` is sent, matching every other official SDK: the
-    /// idempotency here is the gateway's, and an operation that retries in
-    /// one language and not another is a portability trap.
+    /// An `Idempotency-Key` IS sent. The comment that stood here until
+    /// 2026-12-11 said the opposite -- "No `Idempotency-Key` is sent,
+    /// matching every other official SDK: the idempotency here is the
+    /// gateway's, and an operation that retries in one language and not
+    /// another is a portability trap" -- and it is replaced rather than
+    /// deleted, because a false claim sitting beside corrected behaviour is
+    /// worse than no comment at all.
+    ///
+    /// The reasoning was coherent and its premise was false. Measured
+    /// against the deployed gateway on 2026-12-11:
+    ///
+    ///     POST /api/chat/threads, no Idempotency-Key -> 422
+    ///         VALIDATION_FAILED, details.field = "Idempotency-Key"
+    ///     POST /api/chat/threads, with the header    -> 201, thread created
+    ///
+    /// So the header is not an optional optimisation this SDK was declining
+    /// on portability grounds; without it the operation cannot succeed at
+    /// all, in any language.
+    ///
+    /// The portability objection is RESOLVED rather than overridden. It was
+    /// that a key present in one language unlocks automatic POST retry there
+    /// and not elsewhere. Two things answer it: the key is minted once per
+    /// logical call and re-sent across retries, so a replay is deduplicated
+    /// server-side rather than applied twice; and a MINTED key deliberately
+    /// does not unlock automatic retry at all -- only a caller-supplied one
+    /// does (see `Client.send`). The retry asymmetry the comment warned
+    /// about is therefore not created by this change.
     public func createThread(
         mode: String? = nil,
         clientThreadID: String? = nil,
         title: String? = nil,
         workspaceID: String? = nil,
         projectID: String? = nil,
-        channelID: String? = nil
+        channelID: String? = nil,
+        idempotencyKey: String? = nil
     ) async throws -> Any? {
         let mode = mode ?? "single"
         guard ["single", "multi"].contains(mode) else {
@@ -233,6 +315,10 @@ public final class Chat: Namespace {
         }
 
         var body: [String: Any] = [
+            // Pinned by the contract and deliberately NOT a caller argument:
+            // letting callers set it would let them send a version this SDK
+            // has not been tested against.
+            "schema_version": "1.0",
             "mode": mode,
             "client_thread_id": (clientThreadID?.isEmpty == false)
                 ? clientThreadID!
@@ -244,7 +330,11 @@ public final class Chat: Namespace {
         ] where !(value ?? "").isEmpty {
             body[key] = value!
         }
-        return try await client.send(Request("POST", APIPaths.of("chat_threads"), body: body))
+        // Caller value wins; Client.send mints one when this is nil, which
+        // is what makes the operation reachable at all.
+        return try await client.send(Request(
+            "POST", APIPaths.of("chat_threads"), body: body,
+            idempotencyKey: idempotencyKey))
     }
 
     /// Opens a streamed turn.
@@ -252,23 +342,95 @@ public final class Chat: Namespace {
     /// The HTTP status is checked before this returns, so an authentication
     /// or entitlement failure throws here rather than yielding an empty
     /// stream.
+    ///
+    /// REWRITTEN 2026-12-11, because every release through 0.1.0 built a body
+    /// this operation rejects outright. The old body was
+    /// `["message": "<text>"]` plus an optional `thread_id`; measured against
+    /// the deployed gateway that answers `422 VALIDATION_FAILED`, "message
+    /// must be an object.", and once that is fixed it names each further
+    /// missing field in turn. The real required set is `schema_version`,
+    /// `thread_id`, `client_request_id`, `message` (an OBJECT whose `id` is a
+    /// UUID) and `mode`. Note that `message.id` is NOT surfaced at the top
+    /// level of the published schema, so a reader of the contract alone would
+    /// not know to send it.
+    ///
+    /// `mode` is a DIFFERENT closed enum from thread creation's
+    /// `single`/`multi`: `auto`, `write` or `rule`.
+    ///
+    /// `threadID` is REQUIRED and has no default. It was optional through
+    /// 0.1.0, which made the one-argument call printed in this SDK's own
+    /// README construct a request that cannot succeed. Create a thread first
+    /// and stream against its id.
+    ///
+    /// When RESUMING with `lastEventID`, pass the SAME `clientRequestID` you
+    /// used for the original turn. An unknown value on reconnect makes the
+    /// server dispatch a second execution instead of re-attaching to the
+    /// first -- a silent duplicate run rather than a visible error.
     public func stream(
         _ message: String,
-        threadID: String? = nil,
+        threadID: String,
         workspaceID: String? = nil,
-        lastEventID: String? = nil
+        lastEventID: String? = nil,
+        mode: String = "auto",
+        clientRequestID: String? = nil,
+        messageID: String? = nil,
+        idempotencyKey: String? = nil
     ) async throws -> ChatStream {
         try Namespace.requireText(message, "message")
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count > Chat.messageContentMax {
+            // The server trims, then enforces this bound, then 422s. Naming
+            // the limit here turns that into a sentence the caller can act
+            // on. The constant is declared once rather than inlined, because
+            // an undeclared bound is how a caller discovers a limit from a
+            // failure.
+            throw EventiumError.invalidArgument(
+                "message must be at most \(Chat.messageContentMax) characters after "
+                + "trimming, got \(trimmed.count)")
+        }
+        try Namespace.requireUUID(threadID, "threadID")
+        guard Namespace.streamModes.contains(mode) else {
+            throw EventiumError.invalidArgument(
+                "mode must be one of \(Namespace.streamModes), got \"\(mode)\"")
+        }
         if let workspaceID, !workspaceID.isEmpty {
             try Namespace.requireUUID(workspaceID, "workspaceID")
         }
+        if let clientRequestID, !clientRequestID.isEmpty {
+            try Namespace.requireUUID(clientRequestID, "clientRequestID")
+        }
+        if let messageID, !messageID.isEmpty {
+            try Namespace.requireUUID(messageID, "messageID")
+        }
 
-        var body: [String: Any] = ["message": message]
-        if let threadID, !threadID.isEmpty { body["thread_id"] = threadID }
+        var body: [String: Any] = [
+            "schema_version": "1.0",
+            "thread_id": threadID,
+            "client_request_id": (clientRequestID?.isEmpty == false)
+                ? clientRequestID!
+                : Namespace.newClientRequestID(),
+            "message": [
+                "id": (messageID?.isEmpty == false) ? messageID! : Namespace.newUUID(),
+                "content": message,
+            ] as [String: Any],
+            "mode": mode,
+        ]
+        // NOT a field of this operation's schema -- it belongs to thread
+        // creation. Forwarded unchanged because it was already being sent,
+        // and removing it would break a caller for no measured gain.
         if let workspaceID, !workspaceID.isEmpty { body["workspace_id"] = workspaceID }
 
+        // POST /api/chat/stream is one of the five operations the contract
+        // marks Idempotency-Key REQUIRED, and nothing set it on this path, so
+        // no caller could supply one even knowing it was needed. This path
+        // builds its URLRequest directly rather than through Client.send, so
+        // it mints its own. Caller value wins.
         var request = Request(
-            "POST", APIPaths.of("chat_stream"), body: body, accept: "application/x-ndjson")
+            "POST", APIPaths.of("chat_stream"), body: body,
+            idempotencyKey: (idempotencyKey?.isEmpty == false)
+                ? idempotencyKey!
+                : Client.newIdempotencyKey(),
+            accept: "application/x-ndjson")
         request.accept = "application/x-ndjson"
 
         var message2 = try client.urlRequest(for: request)
@@ -382,23 +544,39 @@ public final class Media: Namespace {
 }
 
 public final class Workspaces: Namespace {
+    /// `POST /api/workspaces/{workspace_id}/agent-selection`.
+    ///
+    /// CORRECTED 2026-12-11: this sent PUT, and said PUT, through every
+    /// release to 0.1.0. The contract declares POST, and the gateway routes
+    /// only POST. Measured:
+    ///
+    ///     PUT  /api/workspaces/<uuid>/agent-selection -> 405 method not allowed
+    ///     POST /api/workspaces/<uuid>/agent-selection -> routed
+    ///
+    /// The 405 was especially hard to see from an application, because it
+    /// comes back in the edge PROXY's envelope (`{"code":405,...}`) rather
+    /// than the gateway's `eventium.error.v1` dialect, so it never reached
+    /// the error handling that would have named it.
     public func selectAgent(
-        workspaceID: String, selection: [String: Any]
+        workspaceID: String, selection: [String: Any], idempotencyKey: String? = nil
     ) async throws -> Any? {
         try Namespace.requireUUID(workspaceID, "workspaceID")
         return try await client.send(Request(
-            "PUT",
+            "POST",
             APIPaths.fill(APIPaths.of("workspace_agent_selection"), "workspace_id", workspaceID),
-            body: selection))
+            body: selection, idempotencyKey: idempotencyKey))
     }
 
+    /// `POST /api/workspaces/{workspace_id}/memory-selection`.
+    ///
+    /// CORRECTED 2026-12-11 from PUT, which answers 405. See `selectAgent`.
     public func selectMemory(
-        workspaceID: String, selection: [String: Any]
+        workspaceID: String, selection: [String: Any], idempotencyKey: String? = nil
     ) async throws -> Any? {
         try Namespace.requireUUID(workspaceID, "workspaceID")
         return try await client.send(Request(
-            "PUT",
+            "POST",
             APIPaths.fill(APIPaths.of("workspace_memory_selection"), "workspace_id", workspaceID),
-            body: selection))
+            body: selection, idempotencyKey: idempotencyKey))
     }
 }

@@ -69,16 +69,41 @@ response while three green suites certified it.
 
 ### Streaming chat
 
+A turn belongs to a **thread**, so the thread comes first. `threadID` is a
+required argument; through `0.1.0` it was optional, which allowed a call that
+builds a request the gateway rejects with `422`.
+
 ```swift
 let thread = try await client.chat.createThread(mode: "single")
+
+// Keep your own client_request_id if you intend to resume. See below.
+let clientRequestID = Namespace.newClientRequestID()
+
+// Chat.threadIDFrom, not Page.field(thread, "id"): the 201 wraps the thread
+// in {"schema_version":"1.0","thread":{...}}, so the top level has no `id`.
 let stream = try await client.chat.stream(
     "What did we decide about the migration?",
-    threadID: Page.field(thread, "id"))
+    threadID: Chat.threadIDFrom(thread),
+    mode: "auto",                      // auto, write or rule
+    clientRequestID: clientRequestID)
 
 for try await event in stream {
     print(event.text, terminator: "")
 }
 ```
+
+`mode` here is `auto`, `write` or `rule` — a **different** closed set from
+`createThread`'s `single`/`multi`.
+
+#### Resuming sends the SAME clientRequestID
+
+When you resume with a `lastEventID`, pass the **same** `clientRequestID` you
+used for the original turn. The gateway uses that value to decide whether an
+arriving request is a new turn or a reconnect to one already running, so a
+reconnect carrying an unknown value makes the server **dispatch a second
+execution** instead of re-attaching to the first. That is a silent duplicate
+run, not a visible error — which is why a caller that intends to resume mints
+the id itself rather than letting the SDK mint one it never sees.
 
 `ChatStream` is an `AsyncSequence`, and the iterator forwards to the same
 `next()` the manual form uses, so a truncated turn throws out of the `for`

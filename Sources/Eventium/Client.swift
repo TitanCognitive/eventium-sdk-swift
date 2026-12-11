@@ -44,9 +44,17 @@ public struct Request {
     public var path: String
     public var query: [String: String]
     public var body: [String: Any]?
-    /// Sent as `Idempotency-Key`, and it unlocks retrying a write. Without
-    /// one, a non-idempotent request is not replayed on a transient failure
-    /// unless the server itself said it was safe.
+    /// Sent as `Idempotency-Key`.
+    ///
+    /// A value set HERE is the CALLER's, and it is the only kind that unlocks
+    /// retrying a write: without one, a non-idempotent request is not
+    /// replayed on a transient failure unless the server itself said it was
+    /// safe.
+    ///
+    /// Leaving it nil does NOT mean no header is sent. Since 0.1.1 `send`
+    /// mints one for every non-safe method, because the gateway requires the
+    /// header. A minted key is deliberately NOT treated as a caller's; see
+    /// `send`.
     public var idempotencyKey: String?
     public var requestID: String?
     public var accept: String
@@ -86,7 +94,28 @@ extension Request: @unchecked Sendable {}
 
 /// An Eventium API client.
 public final class Client: @unchecked Sendable {
-    public static let version = "0.1.0"
+    public static let version = "0.1.5"
+
+    /// Methods that cannot create an effect, so they need no idempotency key.
+    ///
+    /// Deliberately NOT `Retry.isIdempotent`'s list, which also contains PUT
+    /// and DELETE: those are idempotent but NOT safe, they do create effects,
+    /// and the gateway's idempotency layer claims them like any other write.
+    public static let safeMethods = ["GET", "HEAD", "OPTIONS"]
+
+    /// Whether `method` can create an effect, and so needs a key.
+    public static func needsIdempotencyKey(_ method: String) -> Bool {
+        !safeMethods.contains(method.uppercased())
+    }
+
+    /// Mints an `Idempotency-Key`.
+    ///
+    /// Minted ONCE PER LOGICAL CALL and re-sent across this SDK's own
+    /// retries, so a retried write is deduplicated by the gateway rather
+    /// than applied twice.
+    public static func newIdempotencyKey() -> String {
+        UUID().uuidString.lowercased()
+    }
 
     private let configuration: Configuration
     private let resolvedBaseURL: String
@@ -191,6 +220,37 @@ public final class Client: @unchecked Sendable {
 
     /// Sends a request and decodes the JSON response.
     public func send(_ request: Request) async throws -> Any? {
+        // The caller's key and the key that goes on the wire are tracked
+        // SEPARATELY, and the distinction is load-bearing twice over.
+        //
+        // ON THE WIRE: every non-safe request carries one. The contract
+        // declares the header required on only five operations, but the
+        // gateway enforces it far more widely -- unified_chat's
+        // IdempotencyService.claim() takes `required: bool = True` and is
+        // called from dozens of handlers across chat, media, assets,
+        // resources, marketplace and the guest runtime. An SDK that
+        // implemented the contract exactly would still omit the header on
+        // paths that refuse without it, and would break again the day a new
+        // handler is added. The product's own web client takes this same
+        // approach and does not consult the contract at all: it sets the
+        // header on every non-GET/HEAD request, in all three transports.
+        //
+        // FOR RETRY: only a CALLER-SUPPLIED key unlocks the automatic replay
+        // of a non-idempotent request. A minted key must NOT, because the SDK
+        // minting one for every POST would otherwise silently switch on
+        // auto-retry for every write on every path -- including those where
+        // there is no evidence the server keeps a claim to deduplicate
+        // against, which makes the "safe replay" a genuine duplicate write.
+        // So the observable retry behaviour of this SDK is UNCHANGED by the
+        // header becoming unconditional. Only the header changed.
+        let callerKey = (request.idempotencyKey?.isEmpty == false)
+            ? request.idempotencyKey
+            : nil
+        var wire = request
+        if callerKey == nil, Client.needsIdempotencyKey(request.method) {
+            wire.idempotencyKey = Client.newIdempotencyKey()
+        }
+
         var attempt = 0
         while true {
             let credential = configuration.credential.map {
@@ -202,12 +262,14 @@ public final class Client: @unchecked Sendable {
                 + "credential=\(credential) attempt=\(attempt)")
 
             do {
-                return try await perform(request)
+                return try await perform(wire)
             } catch let failure as EventiumError {
                 guard Retry.shouldRetry(
                     failure,
                     method: request.method,
-                    idempotencyKey: request.idempotencyKey,
+                    // callerKey, NOT wire.idempotencyKey. A key this SDK
+                    // minted is not the caller accepting a replay.
+                    idempotencyKey: callerKey,
                     attempt: attempt,
                     maxRetries: configuration.retry.maxRetries
                 ) else { throw failure }

@@ -188,4 +188,31 @@ final class MetadataTests: XCTestCase {
         XCTAssertFalse(changelog.lowercased().contains("tbd"),
                        "CHANGELOG.md still contains a TBD")
     }
+
+    func testTheNewestChangelogHeadingIsThisVersion() throws {
+        // ADDED 2026-12-11. This package had NO assertion tying Client.version
+        // to the changelog at all -- only the stub check above, which a
+        // changelog that never mentions the shipping version passes happily.
+        //
+        // The equality, not membership, is the point. The php, dotnet and C
+        // SDKs each carried `version in changelog`, which is satisfied FOREVER
+        // by the first released entry: every later release passes while the
+        // changelog says nothing whatever about the version being shipped. The
+        // NEWEST released heading has to EQUAL the version, so an unchanged
+        // changelog fails the release that forgot it.
+        let changelog = try read("CHANGELOG.md")
+        let released = changelog
+            .split(whereSeparator: \.isNewline)
+            .filter { $0.hasPrefix("## [") && !$0.contains("Unreleased") }
+            .compactMap { line -> String? in
+                guard let open = line.firstIndex(of: "["),
+                      let close = line.firstIndex(of: "]") else { return nil }
+                return String(line[line.index(after: open)..<close])
+            }
+        XCTAssertFalse(released.isEmpty, "the changelog records no released version")
+        XCTAssertEqual(
+            released.first, Client.version,
+            "the newest changelog heading is [\(released.first ?? "none")] but "
+            + "Client.version is \(Client.version)")
+    }
 }

@@ -7,8 +7,18 @@
 // failed TRANSIENTLY may already have been applied -- the gateway could
 // have processed it and lost the response -- so replaying it risks a silent
 // duplicate. A duplicate is worse than a visible error, so this SDK does
-// not retry one unless the caller supplied an idempotency key or the server
+// not retry one unless the CALLER supplied an idempotency key or the server
 // itself said retryable: true.
+//
+// "CALLER" is emphatic as of 2026-12-11, when the SDK began sending an
+// Idempotency-Key on every non-safe request because the gateway requires one.
+// A key this SDK MINTED must not satisfy the rule below, or every POST on
+// every path silently becomes auto-retryable -- including paths where there
+// is no evidence the server keeps a claim to deduplicate against, which makes
+// the replay a genuine duplicate write rather than a safe one. Client.send
+// therefore tracks the caller's key separately from the one it puts on the
+// wire and passes only the caller's here, so this SDK's observable retry
+// behaviour did not change when the header became unconditional.
 
 import Foundation
 
@@ -25,6 +35,8 @@ enum Retry {
         maxRetries: Int
     ) -> Bool {
         guard attempt < maxRetries, failure.isRetryable else { return false }
+        // `idempotencyKey` is the CALLER's, never a minted one. Client.send
+        // enforces that distinction; see the file header.
         if isIdempotent(method) || !(idempotencyKey ?? "").isEmpty { return true }
 
         // Non-idempotent, no key: only an explicit server statement unlocks

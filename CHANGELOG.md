@@ -9,6 +9,182 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.5] - 2026-12-11
+
+### Fixed
+
+- **`Idempotency-Key` is now sent on every non-safe request.** It was sent on
+  none. The omission was a documented decision resting on a false premise —
+  the doc comment on `Chat.createThread` read *"No `Idempotency-Key` is sent,
+  matching every other official SDK: the idempotency here is the gateway's,
+  and an operation that retries in one language and not another is a
+  portability trap."* The reasoning was coherent; the gateway requires the
+  header regardless, and without it `POST /api/chat/threads` cannot succeed in
+  any language. That comment is replaced rather than deleted, because a false
+  claim sitting next to corrected behaviour is worse than no comment.
+
+  The key is minted **once per logical call** and re-sent across the SDK's own
+  retries, so a retried write is deduplicated server-side rather than applied
+  twice. That *resolves* the portability objection instead of overriding it: a
+  key stable for the call makes a retry safe in every language, so doing it
+  everywhere removes the asymmetry rather than creating one.
+
+  It is sent on every non-safe method rather than only the five operations the
+  contract marks required, because the contract **understates** the
+  requirement: the gateway's `IdempotencyService.claim()` takes
+  `required: bool = True` and is called from dozens of handlers across chat,
+  media, assets, resources, marketplace and the guest runtime. An SDK
+  implementing the contract exactly would still be refused on paths the
+  contract does not mark, and would break again the day a handler is added.
+  The product's own web client takes the same approach and does not consult
+  the contract at all.
+
+- **A minted key does not change retry eligibility.** `Retry.shouldRetry` is
+  `if isIdempotent(method) || !(idempotencyKey ?? "").isEmpty`, so had the
+  minted key reached it, the SDK would have begun auto-retrying writes on
+  every path — including those where there is no evidence the server keeps a
+  claim to deduplicate against, making the "safe replay" a genuine duplicate
+  write. `Client.send` therefore tracks the caller's key separately from the
+  one it puts on the wire and passes only the caller's to the retry rule. The
+  observable retry behaviour of this SDK is **unchanged** by this release;
+  only the header changed.
+
+- **`chat.stream` sends the body the operation actually requires:**
+  `schema_version`, `thread_id`, `client_request_id`, `message` as an
+  **object** whose `id` is a UUID, and `mode`. `message.id` is required by the
+  server but is **not surfaced at the top level of the published schema**, so
+  a reader of the contract alone would not know to send it. `mode` is `auto`,
+  `write` or `rule` — a *different* closed enum from thread creation's
+  `single`/`multi`.
+
+- **`threadID` is now a required argument of `chat.stream`.** It was optional,
+  which allowed a one-argument call that constructs a request the gateway
+  rejects.
+
+- **`workspaces.selectAgent` and `selectMemory` send `POST`, not `PUT`.** Both
+  the code and its doc comments said `PUT`; the contract declares `POST` and
+  the gateway routes only `POST`. The `405` was unusually hard to see from an
+  application, because it returns in the edge **proxy's** envelope
+  (`{"code":405,...}`) rather than the gateway's `eventium.error.v1` dialect,
+  so it never reached the error handling that would have named it.
+
+- **A latent bug in the test harness itself.** `ClientTests.clientFor` set
+  `Client.testProtocolClasses` *after* constructing the client, but
+  `Client.init` **reads** that static to build its session — so the first
+  client created in a process got a session that never intercepts and reached
+  the real internet (`NSURLErrorCannotFindHost`). It worked only because
+  `ClientTests` was never the first test class to run; adding a class earlier
+  in the alphabet exposed it immediately, as exactly one failure in the
+  alphabetically first test. The assignment is moved above the constructor.
+
+- **A third defect, which only appears once the first is fixed: the response
+  envelope was never unwrapped.** `POST /api/chat/threads` answers
+  `{"schema_version":"1.0","thread":{...,"id":"<uuid>"}}`, and `Examples.swift` and the README read
+  `id` off the **outer** object — so every successful create yielded no id at
+  all. Nothing threw, so nothing reported it. The java and kotlin SDKs shipped
+  exactly this.
+
+  It was **masked by the missing header**: the call 422'd, so the response path
+  was never reached. A parsing bug cannot be found on a request that never
+  succeeds, which is why fixing the header revealed this one. New
+  ``Chat.threadFrom()` and `Chat.threadIDFrom()`` accept **both** shapes — the contract declares no schema for
+  that 201, so it cannot adjudicate which is canonical, and several fixtures
+  return it flat.
+
+- `createThread` now sends `schema_version: "1.0"`, which the contract pins and
+  which is deliberately not a caller argument.
+
+- `message.content` is bounded client-side at **10000 characters after
+  trimming**, the limit the handler enforces, so an over-long message is a
+  sentence naming the limit rather than a `422`. Tested **at** the bound as
+  well as past it, because an off-by-one there would refuse a message the
+  server accepts — the SDK inventing a limit of its own.
+
+- `mode` is validated client-side against `auto`/`write`/`rule` and refused
+  **before any request is sent**, with a test asserting zero requests reached
+  the wire. It is **optional server-side** and defaults to `auto` there, so the
+  client defaults it and sends it rather than demanding it: a caller omitting
+  it is fine.
+
+### Changed — the scripted test gateway now enforces the contract
+
+This is the substantive change, because the defects above are not interesting
+on their own: **eleven green SDK suites certified them through four releases.**
+
+`ScriptedProtocol` served a response per request index and inspected nothing —
+not the method, not the path, not the headers, not the body. A mock that does
+not enforce the contract's required parameters certifies conformance it never
+tested, and that is *worse* than having no mock, because it produces evidence.
+
+It now refuses what production refuses, with the refusal copied from the live
+response rather than invented: `422`, `VALIDATION_FAILED`, the field named in
+`details.field`. Two rules, deliberately different in kind, in the new
+`Tests/EventiumTests/ContractRequirements.swift`:
+
+1. **Contract-derived.** The required-header set is computed from the pinned
+   `openapi.json` by **resolving `$ref`**. Every parameter in that document is
+   declared through a `$ref`, so code that reads an operation's `parameters`
+   list inline sees objects with no `name`, no `in` and no `required` — it
+   finds **zero** required headers and reports a clean result. That blindness
+   is the mechanism by which this shipped. Hand-listing the five operations was
+   rejected: a hand-listed set goes stale the first time the contract grows an
+   operation, and goes stale silently.
+2. **Unconditional.** A non-safe request must carry an `Idempotency-Key`
+   whatever path it is on. This rule cannot be derived from the contract,
+   because the contract understates it — so it is the one assertion written
+   out by hand.
+
+Enforcement is **on by default**; a test that wants a bare request has to say
+so by name. The permissive default is what certified this defect four times.
+
+Proven by re-introducing the defect rather than assumed. Making
+`Client.newIdempotencyKey()` return `""` and re-running the full suite:
+
+| arm | failing tests of 71 |
+|---|---|
+| fixed SDK | **0** |
+| defect re-injected, contract-enforcing gateway | **13** |
+| defect re-injected, **the permissive gateway that shipped** | **13** |
+
+Honest attribution, because it differs from php's: disabling the gateway guard
+and re-running the same injection also gives 13, so in this package the
+explicit wire assertions catch the regression **on their own** and the guard
+adds no extra detection *for this particular injection*. Its value here is
+prospective — a resource method added later that omits the header fails
+without anyone writing a test naming it. That is why the guard's own wiring is
+tested directly (`testTheGuardWiringActuallyServesThe422AndNotJustComputesIt`)
+rather than inferred from the suite going red: the SDK can no longer build a
+bad request, so nothing else would ever exercise the refusal path, and a gate
+with nothing behind it reports a clean result either way.
+
+Measured rather than assumed: the three failures that are pre-existing in the
+internal staging tree — two stale `2026-08-11` contract literals and two
+missing `Page.collectionKeys` entries — **do not exist in this repository**. It
+already carries the `2026-12-10.1` pin and both collection keys, so its
+baseline was 46 tests / 0 failures and none of those fixes were ported in.
+
+This repository also already carried the `project_id` UUID validation, which
+is preserved untouched.
+
+One test asserted the header was **absent**
+(`testAThreadCreateMintsAClientThreadIDNotAHeader`). It encoded the defect as
+the expectation, so it would have failed this fix and passed the bug. It is
+inverted, renamed, and carries a comment saying so.
+
+A new `testTheNewestChangelogHeadingIsThisVersion` ties `Client.version` to
+this file. There was **no** such assertion before — and deliberately as an
+**equality**, not the `version in changelog` membership form carried by the
+php, dotnet and C SDKs, which is satisfied forever by the first released entry.
+
+### Documentation
+
+- The README and `Examples/Examples.swift` already created a thread before
+  streaming, which php's did not. Both now also state that **resuming requires
+  re-sending the same `clientRequestID`**: an unknown value on reconnect makes
+  the server dispatch a second execution instead of re-attaching, which is a
+  silent duplicate run rather than a visible error.
+- Both document the `mode` enum and the unconditional `Idempotency-Key`.
+
 ## [0.1.2] - 2026-12-10
 
 Re-pins the package's contract resource to `2026-12-09.3` (file sha256

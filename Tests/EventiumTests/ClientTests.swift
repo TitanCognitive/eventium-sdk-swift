@@ -29,18 +29,29 @@ struct ScriptedResponse {
 }
 
 /// Intercepts URLSession and serves the script, recording every request.
+///
+/// CONTRACT ENFORCEMENT added 2026-12-11. Until then this served a scripted
+/// response per request index and inspected nothing -- not the method, not the
+/// path, not the headers, not the body -- so the suite stayed green while both
+/// headline chat operations built requests the deployed gateway refuses. See
+/// ContractRequirements for the measurement and the two rules. `enforce` is
+/// true by DEFAULT, because the permissive default is exactly what certified
+/// this defect through four releases: a test that wants a bare request has to
+/// say so by name.
 final class ScriptedProtocol: URLProtocol {
     nonisolated(unsafe) static var script: [ScriptedResponse] = []
     nonisolated(unsafe) static var requests: [URLRequest] = []
     nonisolated(unsafe) static var bodies: [String] = []
+    nonisolated(unsafe) static var enforce = true
     nonisolated(unsafe) private static let lock = NSLock()
 
-    static func reset(_ responses: [ScriptedResponse]) {
+    static func reset(_ responses: [ScriptedResponse], enforce: Bool = true) {
         lock.lock()
         defer { lock.unlock() }
         script = responses
         requests = []
         bodies = []
+        self.enforce = enforce
     }
 
     static func record(_ request: URLRequest) -> ScriptedResponse {
@@ -95,7 +106,24 @@ final class ScriptedProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        let scripted = Self.record(request)
+        var scripted = Self.record(request)
+
+        // Refuse what production refuses, BEFORE the scripted response is
+        // served. The request is still recorded above, so a test can assert
+        // on what was sent either way.
+        if Self.enforce {
+            var sent: [String: String] = [:]
+            for (name, value) in request.allHTTPHeaderFields ?? [:] { sent[name] = value }
+            if let field = ContractRequirements.missingField(
+                method: request.httpMethod ?? "GET",
+                path: request.url?.path ?? "",
+                headers: sent
+            ) {
+                scripted = ScriptedResponse(
+                    status: 422, body: ContractRequirements.refusal(field: field))
+            }
+        }
+
         var headers = scripted.headers
         headers["Content-Type"] = scripted.contentType
 
@@ -126,15 +154,20 @@ final class ClientTests: XCTestCase {
             logger: logger
         )
         configuration.defaultHeaders["X-Tenant"] = "not-a-secret-but-still-private"
-        let client = try Client(configuration)
         // Injected into the client's own session configuration.
         // URLProtocol.registerClass() registers with the SHARED URL loading
         // system and never reaches a session built from its own
         // configuration: the registration succeeded and the interception
         // still did not happen, so these tests were reaching the real
         // internet and failing with "cannot find host".
+        //
+        // MOVED ABOVE the Client() call 2026-12-11. Client.init READS this
+        // static to build its session, so setting it afterwards leaves the
+        // FIRST client of a process with a non-intercepting session. This
+        // worked only because ClientTests was never the first test class to
+        // run; adding a class earlier in the alphabet exposed it immediately.
         Client.testProtocolClasses = [ScriptedProtocol.self]
-        return client
+        return try Client(configuration)
     }
 
     override func setUp() {
@@ -237,14 +270,26 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(ScriptedProtocol.count, 2, "a server statement permits a replay")
     }
 
-    func testAThreadCreateMintsAClientThreadIDNotAHeader() async throws {
+    func testAThreadCreateMintsAClientThreadIDAndSendsTheHeader() async throws {
+        // INVERTED 2026-12-11. This test asserted
+        // XCTAssertNil(...Idempotency-Key) and was named ...NotAHeader, on the
+        // reasoning that "the idempotency is the gateway's, through
+        // client_thread_id -> source_id, and every other SDK sends none". It
+        // therefore ENCODED THE DEFECT AS THE EXPECTATION: it would have
+        // failed the fix and passed the bug, and it is the reason a green
+        // suite was not evidence of anything here. The gateway answers 422
+        // VALIDATION_FAILED without the header.
+        //
+        // Both halves are asserted now, because the client_thread_id
+        // mechanism was real -- it was just never a substitute for the header
+        // the server requires.
         let client = try clientFor([ScriptedResponse(status: 200, body: #"{"id":"t1"}"#)])
         _ = try await client.chat.createThread()
 
         let last = try XCTUnwrap(ScriptedProtocol.last)
-        // No Idempotency-Key: the idempotency is the gateway's, through
-        // client_thread_id -> source_id, and every other SDK sends none.
-        XCTAssertNil(last.value(forHTTPHeaderField: "Idempotency-Key"))
+        XCTAssertNotNil(
+            last.value(forHTTPHeaderField: "Idempotency-Key"),
+            "POST /api/chat/threads is 422 VALIDATION_FAILED without this header")
         XCTAssertTrue(ScriptedProtocol.lastBody.contains("client_thread_id"))
     }
 
